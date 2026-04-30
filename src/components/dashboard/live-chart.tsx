@@ -76,18 +76,26 @@ const BARS_BEFORE_LOAD_MORE = 55;
 const LAZY_HISTORY_MONTHS_MAX = 24;
 const LOAD_OLDER_DEBOUNCE_MS = 200;
 
+type DrawingEditHandle = "body" | "start" | "end" | "corner-start-end" | "corner-end-start";
+type DrawingHit = { drawing: ChartDrawing; handle: DrawingEditHandle };
+
+function clampDrawingLineWidth(value: unknown): number {
+  const width = Number(value);
+  return Number.isFinite(width) ? Math.max(1, Math.min(10, width)) : 2;
+}
+
 function defaultDrawingSettings(kind: DrawingToolMode): ChartDrawing["settings"] {
   if (kind === "pan") return undefined;
   if (kind === "rectangle") {
-    return { color: "#2962ff", fillColor: "#2962ff", lineWidth: 2, label: "Demand / Supply" };
+    return { color: "#2962ff", fillColor: "#2962ff", lineWidth: 3 };
   }
   if (kind === "support-resistance") {
-    return { color: "#f59e0b", lineWidth: 2, label: "Support / Resistance" };
+    return { color: "#f59e0b", lineWidth: 2 };
   }
   if (kind === "fibonacci") {
-    return { color: "#7c3aed", lineWidth: 1.5, label: "Fibonacci" };
+    return { color: "#7c3aed", lineWidth: 1.5 };
   }
-  return { color: "#2962ff", lineWidth: 2, label: "Trendline" };
+  return { color: "#2962ff", lineWidth: 2 };
 }
 
 function normalizeChartSymbol(s: string): string {
@@ -245,6 +253,7 @@ export function LiveChart({
   const backtestMarkersRef = useRef<ISeriesMarkersPluginApi<UTCTimestamp> | null>(null);
   const entryPriceLineRef = useRef<IPriceLine | null>(null);
   const markPriceLineRef = useRef<IPriceLine | null>(null);
+  const candleCloseLineRef = useRef<IPriceLine | null>(null);
   const manualPaperPositionRef = useRef<{ entryPrice: number; qty: number } | null>(null);
   const syncPaperPriceLinesRef = useRef<(() => void) | null>(null);
   const liveMarkPriceSetterRef = useRef<(price: number) => void>(() => {});
@@ -258,10 +267,12 @@ export function LiveChart({
   const onHistoryChangeRef = useRef<Props["onHistoryChange"]>(onHistoryChange);
   const onIntervalChangeRef = useRef<Props["onIntervalChange"]>(onIntervalChange);
   const drawingToolRef = useRef<DrawingToolMode>("pan");
+  const selectedDrawingIdRef = useRef<string | null>(null);
   const drawingDragRef = useRef<{ pointerId: number } | null>(null);
   const drawingEditDragRef = useRef<{
     pointerId: number;
     drawingId: string;
+    handle: DrawingEditHandle;
     last: { time: UTCTimestamp; price: number };
   } | null>(null);
   const historyRef = useRef<SpotKlineBar[]>([]);
@@ -308,6 +319,7 @@ export function LiveChart({
   backtestOverlayRef.current = backtestOverlay;
   onHistoryChangeRef.current = onHistoryChange;
   onIntervalChangeRef.current = onIntervalChange;
+  selectedDrawingIdRef.current = selectedDrawingId;
   replayActiveRef.current = replayActive;
   replayIndexRef.current = replayIndex;
   replayPickingRef.current = replayPicking;
@@ -362,6 +374,11 @@ export function LiveChart({
     drawingsRef.current = drawings;
     repaintDrawingsRef.current?.();
   }, [drawings]);
+
+  useEffect(() => {
+    selectedDrawingIdRef.current = selectedDrawingId;
+    repaintDrawingsRef.current?.();
+  }, [selectedDrawingId]);
 
   useEffect(() => {
     const overlay = backtestOverlayRef.current;
@@ -493,6 +510,7 @@ export function LiveChart({
     let loadOlderDebounce: ReturnType<typeof setTimeout> | undefined;
     let unsubscribeVisibleRange: (() => void) | undefined;
     let unsubCandleDataChanged: (() => void) | undefined;
+    let removePriceAxisWheelHandlers: (() => void) | undefined;
 
     chartRef.current?.remove();
     chartRef.current = null;
@@ -637,12 +655,59 @@ export function LiveChart({
         seriesRef.current = candleSeries;
         volumeSeriesRef.current = volumeSeries;
 
+        const isOverRightPriceAxis = (event: MouseEvent | WheelEvent) => {
+          const rect = containerRef.current?.getBoundingClientRect();
+          if (!rect) return false;
+          const priceAxisWidth = chart.priceScale("right").width();
+          return (
+            event.clientX >= rect.right - priceAxisWidth - 4 &&
+            event.clientX <= rect.right &&
+            event.clientY >= rect.top &&
+            event.clientY <= rect.bottom
+          );
+        };
+
+        const onPriceAxisWheel = (event: WheelEvent) => {
+          if (drawingToolRef.current !== "pan" || !isOverRightPriceAxis(event)) return;
+          const priceScale = chart.priceScale("right");
+          const range = priceScale.getVisibleRange();
+          if (!range) return;
+          event.preventDefault();
+          event.stopPropagation();
+
+          const rect = containerRef.current?.getBoundingClientRect();
+          const hoveredPrice =
+            rect == null ? null : candleSeries.coordinateToPrice(event.clientY - rect.top);
+          const anchor =
+            typeof hoveredPrice === "number" && Number.isFinite(hoveredPrice)
+              ? Math.min(range.to, Math.max(range.from, hoveredPrice))
+              : (range.from + range.to) / 2;
+          const factor = event.deltaY < 0 ? 0.88 : 1.12;
+          const nextFrom = anchor - (anchor - range.from) * factor;
+          const nextTo = anchor + (range.to - anchor) * factor;
+          if (Number.isFinite(nextFrom) && Number.isFinite(nextTo) && nextTo > nextFrom) {
+            priceScale.setVisibleRange({ from: nextFrom, to: nextTo });
+          }
+        };
+
+        const onPriceAxisDoubleClick = (event: MouseEvent) => {
+          if (!isOverRightPriceAxis(event)) return;
+          chart.priceScale("right").setAutoScale(true);
+        };
+
+        containerRef.current.addEventListener("wheel", onPriceAxisWheel, { passive: false });
+        containerRef.current.addEventListener("dblclick", onPriceAxisDoubleClick);
+        removePriceAxisWheelHandlers = () => {
+          containerRef.current?.removeEventListener("wheel", onPriceAxisWheel);
+          containerRef.current?.removeEventListener("dblclick", onPriceAxisDoubleClick);
+        };
+
         const repaintDrawings = () => {
           const canvas = drawingCanvasRef.current;
           const ch = chartRef.current;
           const ser = seriesRef.current;
           if (!canvas || !ch || !ser) return;
-          paintChartDrawings(canvas, ch, ser, drawingsRef.current, drawingDraftRef.current);
+          paintChartDrawings(canvas, ch, ser, drawingsRef.current, drawingDraftRef.current, selectedDrawingIdRef.current);
         };
         repaintDrawingsRef.current = repaintDrawings;
         repaintDrawings();
@@ -892,6 +957,8 @@ export function LiveChart({
       unsubCandleDataChanged?.();
       unsubCandleDataChanged = undefined;
       unsubscribeVisibleRange?.();
+      removePriceAxisWheelHandlers?.();
+      removePriceAxisWheelHandlers = undefined;
       ro.disconnect();
       wsRef.current?.close();
       wsRef.current = null;
@@ -900,6 +967,7 @@ export function LiveChart({
       backtestMarkersRef.current?.detach();
       backtestMarkersRef.current = null;
       repaintBacktestOverlayRef.current = null;
+      candleCloseLineRef.current = null;
       removePaperPriceLinesFromSeries();
       syncPaperPriceLinesRef.current = null;
       chartRef.current?.remove();
@@ -956,6 +1024,37 @@ export function LiveChart({
     const id = window.setInterval(() => setClockNow(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, []);
+
+  useEffect(() => {
+    const series = seriesRef.current;
+    if (!series) return;
+    const activeBar = renderedBars().at(-1);
+    if (!activeBar) {
+      if (candleCloseLineRef.current) {
+        series.removePriceLine(candleCloseLineRef.current);
+        candleCloseLineRef.current = null;
+      }
+      return;
+    }
+
+    const closeAt = Number(activeBar.time) * 1000 + binanceIntervalDurationMs(chartInterval);
+    const title = formatCountdown(closeAt - clockNow);
+    const options = {
+      price: Number(activeBar.close),
+      color: "#2962ff",
+      lineVisible: false,
+      axisLabelVisible: true,
+      title,
+    };
+
+    if (!candleCloseLineRef.current) {
+      candleCloseLineRef.current = series.createPriceLine(options);
+    } else {
+      candleCloseLineRef.current.applyOptions(options);
+    }
+    // renderedBars intentionally reads refs synced above.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clockNow, chartInterval, replayActive, replayIndex, status]);
 
   useEffect(() => {
     if (!replayActive) return;
@@ -1068,7 +1167,11 @@ export function LiveChart({
     return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
   }
 
-  function hitTestDrawing(clientX: number, clientY: number): ChartDrawing | null {
+  function distanceToPoint(px: number, py: number, x: number, y: number) {
+    return Math.hypot(px - x, py - y);
+  }
+
+  function hitTestDrawing(clientX: number, clientY: number): DrawingHit | null {
     const container = containerRef.current;
     const series = seriesRef.current;
     if (!container || !series) return null;
@@ -1076,6 +1179,7 @@ export function LiveChart({
     const x = clientX - rect.left;
     const y = clientY - rect.top;
     const tolerance = 10;
+    const handleTolerance = 12;
 
     for (let i = drawingsRef.current.length - 1; i >= 0; i--) {
       const drawing = drawingsRef.current[i];
@@ -1083,8 +1187,15 @@ export function LiveChart({
       const end = drawingPoint(drawing, "end");
       if (!start || !end) continue;
 
+      if (distanceToPoint(x, y, start.x, start.y) <= handleTolerance) {
+        return { drawing, handle: "start" };
+      }
+      if (distanceToPoint(x, y, end.x, end.y) <= handleTolerance) {
+        return { drawing, handle: "end" };
+      }
+
       if (drawing.kind === "support-resistance") {
-        if (Math.abs(y - start.y) <= tolerance) return drawing;
+        if (Math.abs(y - start.y) <= tolerance) return { drawing, handle: "body" };
         continue;
       }
 
@@ -1093,9 +1204,24 @@ export function LiveChart({
         const right = Math.max(start.x, end.x);
         const top = Math.min(start.y, end.y);
         const bottom = Math.max(start.y, end.y);
-        const nearHorizontal = x >= left - tolerance && x <= right + tolerance && (Math.abs(y - top) <= tolerance || Math.abs(y - bottom) <= tolerance);
-        const nearVertical = y >= top - tolerance && y <= bottom + tolerance && (Math.abs(x - left) <= tolerance || Math.abs(x - right) <= tolerance);
-        if (nearHorizontal || nearVertical) return drawing;
+        const cornerStartEnd = { x: start.x, y: end.y };
+        const cornerEndStart = { x: end.x, y: start.y };
+        if (distanceToPoint(x, y, cornerStartEnd.x, cornerStartEnd.y) <= handleTolerance) {
+          return { drawing, handle: "corner-start-end" };
+        }
+        if (distanceToPoint(x, y, cornerEndStart.x, cornerEndStart.y) <= handleTolerance) {
+          return { drawing, handle: "corner-end-start" };
+        }
+        const nearHorizontal =
+          x >= left - tolerance &&
+          x <= right + tolerance &&
+          (Math.abs(y - top) <= tolerance || Math.abs(y - bottom) <= tolerance);
+        const nearVertical =
+          y >= top - tolerance &&
+          y <= bottom + tolerance &&
+          (Math.abs(x - left) <= tolerance || Math.abs(x - right) <= tolerance);
+        const inside = x >= left && x <= right && y >= top && y <= bottom;
+        if (nearHorizontal || nearVertical || inside) return { drawing, handle: "body" };
         continue;
       }
 
@@ -1107,12 +1233,16 @@ export function LiveChart({
         for (const level of levels) {
           const price = drawing.p1 + (drawing.p2 - drawing.p1) * level;
           const levelY = series.priceToCoordinate(price);
-          if (levelY != null && Math.abs(y - levelY) <= tolerance) return drawing;
+          if (levelY != null && Math.abs(y - levelY) <= tolerance) {
+            return { drawing, handle: "body" };
+          }
         }
         continue;
       }
 
-      if (distanceToSegment(x, y, start.x, start.y, end.x, end.y) <= tolerance) return drawing;
+      if (distanceToSegment(x, y, start.x, start.y, end.x, end.y) <= tolerance) {
+        return { drawing, handle: "body" };
+      }
     }
 
     return null;
@@ -1126,6 +1256,29 @@ export function LiveChart({
       p1: drawing.p1 + deltaPrice,
       p2: drawing.p2 + deltaPrice,
     };
+  }
+
+  function editDrawingWithHandle(
+    drawing: ChartDrawing,
+    handle: DrawingEditHandle,
+    pt: { time: UTCTimestamp; price: number },
+    deltaTime: number,
+    deltaPrice: number
+  ): ChartDrawing {
+    if (handle === "body") return shiftDrawing(drawing, deltaTime, deltaPrice);
+    if (drawing.kind === "support-resistance") {
+      return { ...drawing, p1: pt.price, p2: pt.price };
+    }
+    if (handle === "start") {
+      return { ...drawing, t1: pt.time, p1: pt.price };
+    }
+    if (handle === "end") {
+      return { ...drawing, t2: pt.time, p2: pt.price };
+    }
+    if (handle === "corner-start-end") {
+      return { ...drawing, t1: pt.time, p2: pt.price };
+    }
+    return { ...drawing, t2: pt.time, p1: pt.price };
   }
 
   function onChartPointerDownCapture(e: React.PointerEvent<HTMLDivElement>) {
@@ -1144,7 +1297,13 @@ export function LiveChart({
     const target = e.target as HTMLElement | null;
     if (target?.closest("button,input,textarea,select")) return;
     const hit = hitTestDrawing(e.clientX, e.clientY);
-    if (!hit) return;
+    if (!hit) {
+      if (selectedDrawingIdRef.current) {
+        setSelectedDrawingId(null);
+        setDrawingSettingsOpen(false);
+      }
+      return;
+    }
 
     const container = containerRef.current;
     const chart = chartRef.current;
@@ -1155,9 +1314,14 @@ export function LiveChart({
 
     e.preventDefault();
     e.stopPropagation();
-    setSelectedDrawingId(hit.id);
+    setSelectedDrawingId(hit.drawing.id);
     setDrawingSettingsOpen(false);
-    drawingEditDragRef.current = { pointerId: e.pointerId, drawingId: hit.id, last: pt };
+    drawingEditDragRef.current = {
+      pointerId: e.pointerId,
+      drawingId: hit.drawing.id,
+      handle: hit.handle,
+      last: pt,
+    };
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
@@ -1180,7 +1344,9 @@ export function LiveChart({
     drawingEditDragRef.current = { ...drag, last: pt };
     setDrawings((prev) =>
       prev.map((drawing) =>
-        drawing.id === drag.drawingId ? shiftDrawing(drawing, deltaTime, deltaPrice) : drawing
+        drawing.id === drag.drawingId
+          ? editDrawingWithHandle(drawing, drag.handle, pt, deltaTime, deltaPrice)
+          : drawing
       )
     );
   }
@@ -1312,10 +1478,47 @@ export function LiveChart({
   );
 
   const selectedDrawing = drawings.find((drawing) => drawing.id === selectedDrawingId) ?? null;
-  const currentBars = renderedBars();
-  const activeBar = currentBars.at(-1);
-  const candleCloseAt = activeBar ? Number(activeBar.time) * 1000 + binanceIntervalDurationMs(chartInterval) : null;
-  const candleCloseCountdown = candleCloseAt == null ? null : formatCountdown(candleCloseAt - clockNow);
+  const selectedDrawingToolbarStyle = (() => {
+    if (!selectedDrawing) return null;
+    const start = drawingPoint(selectedDrawing, "start");
+    const end = drawingPoint(selectedDrawing, "end");
+    const area = chartAreaRef.current;
+    if (!start || !end || !area) return null;
+
+    const toolbarWidth = 360;
+    const midX =
+      selectedDrawing.kind === "support-resistance"
+        ? Math.min(area.clientWidth - 40, Math.max(130, area.clientWidth / 2))
+        : (start.x + end.x) / 2;
+    const topY = selectedDrawing.kind === "support-resistance" ? start.y : Math.min(start.y, end.y);
+    const left = Math.min(
+      Math.max(72, midX - toolbarWidth / 2),
+      Math.max(72, area.clientWidth - toolbarWidth - 12)
+    );
+    const top = Math.max(12, Math.min(topY - 54, Math.max(12, area.clientHeight - 108)));
+    return { left, top };
+  })();
+
+  function updateSelectedDrawingSettings(settings: Partial<NonNullable<ChartDrawing["settings"]>>) {
+    if (!selectedDrawing) return;
+    setDrawings((prev) =>
+      prev.map((drawing) =>
+        drawing.id === selectedDrawing.id
+          ? {
+              ...drawing,
+              settings: { ...drawing.settings, ...settings },
+            }
+          : drawing
+      )
+    );
+  }
+
+  function deleteSelectedDrawing() {
+    if (!selectedDrawing) return;
+    setDrawings((prev) => prev.filter((drawing) => drawing.id !== selectedDrawing.id));
+    setSelectedDrawingId(null);
+    setDrawingSettingsOpen(false);
+  }
 
   return (
     <div className="flex h-full min-h-0 w-full flex-col bg-[#f4f7ff]">
@@ -1327,11 +1530,6 @@ export function LiveChart({
               <span className="truncate text-[15px] font-semibold tracking-tight text-[#0f172a] tabular-nums">
                 {formatWatchlistLabel(symbol)}
               </span>
-              {candleCloseCountdown ? (
-                <span className="rounded-full border border-[#dbe7ff] bg-white px-2 py-1 text-[11px] font-semibold tabular-nums text-[#1d4ed8] shadow-sm">
-                  Close {candleCloseCountdown}
-                </span>
-              ) : null}
             </div>
 
             <nav
@@ -1432,10 +1630,6 @@ export function LiveChart({
             <div className="ml-auto flex flex-wrap items-center gap-3">
               {status === "loading" ? (
                 <span className="text-[11px] text-[#787b86]">Loading…</span>
-              ) : status === "ready" ? (
-                <span className="hidden text-[11px] text-[#787b86] lg:inline">
-                  Wheel zoom · drag axes · Esc → pan
-                </span>
               ) : null}
               <label className="flex cursor-pointer items-center gap-1.5 rounded-full px-2 py-1 text-[11px] text-[#5b6475] transition-colors hover:bg-white/80 hover:text-[#0f172a]">
                 <input
@@ -1664,25 +1858,79 @@ export function LiveChart({
             </button>
           </div>
 
-          {selectedDrawing ? (
-            <div className="absolute left-16 top-3 z-[30] flex items-center gap-2 rounded-full border border-[#dbe7ff] bg-white/90 px-3 py-1.5 text-[11px] font-semibold text-[#0f172a] shadow-lg shadow-[#2962ff]/10 backdrop-blur">
-              <span className="size-2 rounded-full bg-[#2962ff]" />
-              <span className="capitalize">
-                {selectedDrawing.settings?.label ?? selectedDrawing.kind.replace("-", " ")}
-              </span>
+          {selectedDrawing && selectedDrawingToolbarStyle ? (
+            <div
+              style={selectedDrawingToolbarStyle}
+              className="absolute z-[35] flex items-center gap-1 rounded-lg border border-[#e5e7eb] bg-white/95 px-2 py-1.5 text-xs text-[#111827] shadow-xl shadow-[#0f172a]/10 backdrop-blur"
+            >
+              <span className="mx-1 h-5 border-l border-dashed border-[#cbd5e1]" aria-hidden />
+              <input
+                type="color"
+                value={selectedDrawing.settings?.color ?? "#2962ff"}
+                onChange={(e) => updateSelectedDrawingSettings({ color: e.target.value })}
+                title="Line color"
+                aria-label="Line color"
+                className="h-7 w-7 cursor-pointer rounded border border-[#e5e7eb] bg-white p-0.5"
+              />
+              {selectedDrawing.kind === "rectangle" ? (
+                <input
+                  type="color"
+                  value={selectedDrawing.settings?.fillColor ?? selectedDrawing.settings?.color ?? "#2962ff"}
+                  onChange={(e) => updateSelectedDrawingSettings({ fillColor: e.target.value })}
+                  title="Fill color"
+                  aria-label="Fill color"
+                  className="h-7 w-7 cursor-pointer rounded border border-[#e5e7eb] bg-white p-0.5"
+                />
+              ) : null}
+              <select
+                value={clampDrawingLineWidth(selectedDrawing.settings?.lineWidth)}
+                onChange={(e) => updateSelectedDrawingSettings({ lineWidth: clampDrawingLineWidth(e.target.value) })}
+                title="Line width"
+                aria-label="Line width"
+                className="h-7 rounded border border-transparent bg-white px-1 text-xs font-medium outline-none hover:border-[#dbe7ff] hover:bg-[#f8fbff]"
+              >
+                {[1, 2, 3, 4, 6, 8, 10].map((width) => (
+                  <option key={width} value={width}>
+                    {width}px
+                  </option>
+                ))}
+              </select>
               <button
                 type="button"
                 onClick={() => setDrawingSettingsOpen(true)}
-                className="inline-flex size-5 items-center justify-center rounded-full text-[#64748b] hover:bg-[#eff6ff] hover:text-[#1d4ed8]"
-                aria-label="Open selected drawing settings"
+                className="inline-flex size-7 items-center justify-center rounded-md text-[#475569] transition-colors hover:bg-[#eff6ff] hover:text-[#1d4ed8]"
+                title="More drawing settings"
+                aria-label="More drawing settings"
               >
-                <Settings className="size-3.5" aria-hidden />
+                <Settings className="size-4" aria-hidden />
               </button>
+              <button
+                type="button"
+                onClick={deleteSelectedDrawing}
+                className="inline-flex size-7 items-center justify-center rounded-md text-[#475569] transition-colors hover:bg-red-50 hover:text-red-600"
+                title="Delete drawing"
+                aria-label="Delete drawing"
+              >
+                <Trash2 className="size-4" aria-hidden />
+              </button>
+              <span className="px-1 text-lg leading-none text-[#64748b]" aria-hidden>
+                ...
+              </span>
             </div>
           ) : null}
 
           {drawingSettingsOpen && selectedDrawing ? (
-            <div className="absolute left-16 top-14 z-[40] w-72 rounded-2xl border border-[#dbe7ff] bg-white p-3 text-xs text-[#475569] shadow-2xl shadow-[#0f172a]/15">
+            <div
+              style={
+                selectedDrawingToolbarStyle
+                  ? {
+                      left: selectedDrawingToolbarStyle.left,
+                      top: selectedDrawingToolbarStyle.top + 44,
+                    }
+                  : undefined
+              }
+              className="absolute left-16 top-14 z-[40] w-72 rounded-2xl border border-[#dbe7ff] bg-white p-3 text-xs text-[#475569] shadow-2xl shadow-[#0f172a]/15"
+            >
               <div className="flex items-center justify-between border-b border-[#dbe7ff] pb-2">
                 <div>
                   <p className="font-semibold text-[#0f172a]">Drawing settings</p>
@@ -1768,8 +2016,9 @@ export function LiveChart({
                   <input
                     type="number"
                     min={1}
-                    max={8}
-                    value={selectedDrawing.settings?.lineWidth ?? 2}
+                    max={10}
+                    step={1}
+                    value={clampDrawingLineWidth(selectedDrawing.settings?.lineWidth)}
                     onChange={(e) =>
                       setDrawings((prev) =>
                         prev.map((drawing) =>
@@ -1778,7 +2027,7 @@ export function LiveChart({
                                 ...drawing,
                                 settings: {
                                   ...drawing.settings,
-                                  lineWidth: Math.max(1, Math.min(8, Number(e.target.value) || 2)),
+                                  lineWidth: clampDrawingLineWidth(e.target.value),
                                 },
                               }
                             : drawing

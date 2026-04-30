@@ -12,6 +12,9 @@ import next from "next";
 import { Server as SocketIOServer } from "socket.io";
 import { logger } from "@/lib/logger";
 import { processPriceTick } from "@/lib/execution/process-price-tick";
+import { connectDB } from "@/lib/db/mongoose";
+import { ExecutionSession } from "@/models/ExecutionSession";
+import { getDeltaTickerPrice } from "@/lib/broker/delta-exchange";
 
 const dev = process.env.NODE_ENV !== "production";
 const port = parseInt(process.env.PORT ?? "3000", 10);
@@ -56,6 +59,29 @@ app.prepare().then(() => {
     io.to(`price:${DEMO_SYMBOL}`).emit("tick", payload);
     void processPriceTick(DEMO_SYMBOL, demoPrice, payload.ts);
   }, 2000);
+
+  setInterval(() => {
+    void (async () => {
+      if (process.env.ENABLE_DELTA_MARKET_POLLING === "false") return;
+      await connectDB();
+      const sessions = await ExecutionSession.find({ status: "running" }).select("symbol").lean();
+      const symbols = Array.from(new Set(sessions.map((session) => String(session.symbol).toUpperCase()).filter(Boolean)));
+      for (const symbol of symbols) {
+        if (symbol === DEMO_SYMBOL) continue;
+        try {
+          const ticker = await getDeltaTickerPrice(symbol);
+          const payload = { symbol, price: ticker.price, ts: Date.now(), productId: ticker.productId };
+          io.to(`price:${symbol}`).emit("tick", payload);
+          await processPriceTick(symbol, ticker.price, payload.ts);
+        } catch (err) {
+          logger.warn("Delta market polling failed", { symbol, err });
+        }
+      }
+    })().catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!msg.includes("MONGODB_URI")) logger.warn("Delta market polling loop failed", { err });
+    });
+  }, Number(process.env.DELTA_MARKET_POLL_MS ?? 5000));
 
   const listen = () => {
     const hostLabel = listenHost ?? "0.0.0.0 (all interfaces)";

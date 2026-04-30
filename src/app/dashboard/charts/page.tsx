@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   CartesianGrid,
@@ -199,7 +200,7 @@ export default function ChartsPage() {
   const [result, setResult] = useState<BacktestResult | null>(null);
   const [showMarkers, setShowMarkers] = useState(true);
   const [reportDrawerOpen, setReportDrawerOpen] = useState(true);
-  const [rightDrawerOpen, setRightDrawerOpen] = useState(true);
+  const [rightDrawerOpen, setRightDrawerOpen] = useState(false);
   const [indicatorDialogOpen, setIndicatorDialogOpen] = useState(false);
   const [settingsStudyId, setSettingsStudyId] = useState<string | null>(null);
   const [appliedStudies, setAppliedStudies] = useState<AppliedChartStudy[]>([]);
@@ -569,6 +570,12 @@ export default function ChartsPage() {
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-gradient-to-br from-[#f7fbff] via-white to-[#eef5ff] md:flex-row">
+      <Link
+        href="/dashboard"
+        className="absolute left-4 top-4 z-30 rounded-full border border-[#bfdbfe] bg-white/95 px-4 py-2 text-xs font-semibold text-[#1d4ed8] shadow-lg shadow-[#2962ff]/10 backdrop-blur transition-all duration-200 hover:-translate-y-0.5 hover:border-[#2962ff] hover:bg-[#eff6ff] hover:shadow-xl"
+      >
+        Dashboard
+      </Link>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col border-[#dbe7ff] md:border-r">
         <div className="min-h-0 flex-1">
           <LiveChart

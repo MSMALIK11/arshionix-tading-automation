@@ -11,7 +11,7 @@ const ExecutionSessionSchema = new Schema(
   { timestamps: true }
 );
 
-ExecutionSessionSchema.index({ userId: 1, strategyId: 1 }, { unique: true });
+ExecutionSessionSchema.index({ userId: 1, strategyId: 1, symbol: 1 }, { unique: true });
 
 export type ExecutionSessionDoc = InferSchemaType<typeof ExecutionSessionSchema> & {
   _id: mongoose.Types.ObjectId;

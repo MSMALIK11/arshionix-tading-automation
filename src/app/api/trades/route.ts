@@ -12,6 +12,7 @@ export const GET = withErrorHandler(async (req: Request) => {
   const url = new URL(req.url);
   const status = url.searchParams.get("status");
   const symbol = url.searchParams.get("symbol")?.trim();
+  const strategyId = url.searchParams.get("strategyId")?.trim();
   const paperParam = url.searchParams.get("paper");
   const limitRaw = url.searchParams.get("limit");
   const limit = Math.min(500, Math.max(1, Number.parseInt(limitRaw ?? "100", 10) || 100));
@@ -19,6 +20,7 @@ export const GET = withErrorHandler(async (req: Request) => {
   const q: Record<string, unknown> = { userId: session.sub };
   if (status === "open" || status === "closed") q.status = status;
   if (symbol) q.symbol = symbol;
+  if (strategyId) q.strategyId = strategyId;
   if (paperParam === "true") q.paper = true;
   if (paperParam === "false") q.paper = false;
 

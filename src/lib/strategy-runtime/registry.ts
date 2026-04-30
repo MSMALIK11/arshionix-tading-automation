@@ -4,6 +4,19 @@ export type StrategyModuleMeta = {
   id: string;
   label: string;
   description?: string;
+  inputs?: StrategyModuleInput[];
+};
+
+export type StrategyModuleInput = {
+  key: string;
+  label: string;
+  type: "number" | "boolean" | "text";
+  defaultValue: number | boolean | string;
+  min?: number;
+  max?: number;
+  step?: number;
+  group?: string;
+  help?: string;
 };
 
 type Entry = { meta: StrategyModuleMeta; evaluate: StrategyModuleFn };

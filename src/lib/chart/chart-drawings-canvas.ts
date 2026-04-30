@@ -53,6 +53,11 @@ export type ChartDrawingDraft =
   | { kind: "support-resistance"; t1: UTCTimestamp; p1: number; t2: UTCTimestamp; p2: number }
   | { kind: "rectangle"; t1: UTCTimestamp; p1: number; t2: UTCTimestamp; p2: number };
 
+function drawingLineWidth(settings?: ChartDrawingSettings): number {
+  const raw = Number(settings?.lineWidth ?? 2);
+  return Number.isFinite(raw) ? Math.max(1, Math.min(10, raw)) : 2;
+}
+
 function timeToUnixSeconds(t: unknown): UTCTimestamp | null {
   if (typeof t === "number" && Number.isFinite(t)) return t as UTCTimestamp;
   return null;
@@ -84,7 +89,8 @@ export function paintChartDrawings(
   chart: IChartApi,
   series: ISeriesApi<"Candlestick">,
   drawings: ChartDrawing[],
-  draft: ChartDrawingDraft | null
+  draft: ChartDrawingDraft | null,
+  selectedDrawingId?: string | null
 ): void {
   const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
   const rect = canvas.getBoundingClientRect();
@@ -106,7 +112,7 @@ export function paintChartDrawings(
   const strokeCommitted = (settings?: ChartDrawingSettings) => {
     ctx.strokeStyle = settings?.color ?? "#2962ff";
     ctx.globalAlpha = 1;
-    ctx.lineWidth = settings?.lineWidth ?? 2;
+    ctx.lineWidth = drawingLineWidth(settings);
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
     ctx.setLineDash([]);
@@ -147,6 +153,62 @@ export function paintChartDrawings(
     }
   };
 
+  const paintHandle = (x: number, y: number) => {
+    ctx.save();
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = "#ffffff";
+    ctx.strokeStyle = "#2962ff";
+    ctx.lineWidth = 2;
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.arc(x, y, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  };
+
+  const paintSelectedHandles = (drawing: ChartDrawing) => {
+    const x1 = chart.timeScale().timeToCoordinate(drawing.t1);
+    const y1 = series.priceToCoordinate(drawing.p1);
+    const x2 = chart.timeScale().timeToCoordinate(drawing.t2);
+    const y2 = series.priceToCoordinate(drawing.p2);
+    if (x1 == null || y1 == null || x2 == null || y2 == null) return;
+
+    ctx.save();
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = "#2962ff";
+    ctx.lineWidth = Math.max(1, drawingLineWidth(drawing.settings));
+    ctx.setLineDash([4, 4]);
+
+    if (drawing.kind === "rectangle") {
+      const left = Math.min(x1, x2);
+      const top = Math.min(y1, y2);
+      const width = Math.abs(x2 - x1);
+      const height = Math.abs(y2 - y1);
+      ctx.strokeRect(left, top, width, height);
+      paintHandle(x1, y1);
+      paintHandle(x2, y2);
+      paintHandle(x1, y2);
+      paintHandle(x2, y1);
+    } else if (drawing.kind === "support-resistance") {
+      ctx.beginPath();
+      ctx.moveTo(0, y1);
+      ctx.lineTo(w, y1);
+      ctx.stroke();
+      paintHandle(18, y1);
+      paintHandle(w - 18, y1);
+    } else {
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+      paintHandle(x1, y1);
+      paintHandle(x2, y2);
+    }
+
+    ctx.restore();
+  };
+
   const paintRect = (
     t1: UTCTimestamp,
     p1: number,
@@ -167,17 +229,17 @@ export function paintChartDrawings(
     if (draft) strokeDraft();
     else strokeCommitted(settings);
     if (!draft) {
-      ctx.globalAlpha = 0.12;
+      ctx.globalAlpha = 0.24;
       ctx.fillStyle = settings?.fillColor ?? settings?.color ?? "#2962ff";
       ctx.fillRect(left, top, rw, rh);
       ctx.globalAlpha = 1;
       strokeCommitted(settings);
     }
     ctx.strokeRect(left, top, rw, rh);
-    if (!draft) {
+    if (!draft && settings?.label) {
       ctx.fillStyle = settings?.color ?? "#2962ff";
       ctx.font = "600 11px ui-sans-serif, system-ui";
-      ctx.fillText(settings?.label ?? "Zone", left + 6, top + 14);
+      ctx.fillText(settings.label, left + 6, top + 14);
     }
   };
 
@@ -194,10 +256,10 @@ export function paintChartDrawings(
     ctx.moveTo(0, y);
     ctx.lineTo(w, y);
     ctx.stroke();
-    if (!draft) {
+    if (!draft && settings?.label) {
       ctx.fillStyle = settings?.color ?? "#2962ff";
       ctx.font = "600 11px ui-sans-serif, system-ui";
-      ctx.fillText(settings?.label ?? "S/R", 10, y - 6);
+      ctx.fillText(settings.label, 10, y - 6);
     }
   };
 
@@ -249,6 +311,9 @@ export function paintChartDrawings(
       paintRect(d.t1, d.p1, d.t2, d.p2, false, d.settings);
     }
   }
+
+  const selectedDrawing = drawings.find((drawing) => drawing.id === selectedDrawingId);
+  if (selectedDrawing) paintSelectedHandles(selectedDrawing);
 
   if (draft) {
     if (draft.kind === "trendline") {

@@ -10,29 +10,21 @@ import type { Candle } from "@/lib/strategy/indicators";
 import { evaluateEntry } from "@/lib/strategy/evaluate-entry";
 import { hasOpenDuplicate } from "@/lib/execution/duplicate-guard";
 import { canOpenTrade, positionQtyFromRisk, recordPaperLoss } from "@/lib/risk/manager";
-import { getDeltaCredentialsForUser } from "@/lib/broker/user-credentials";
-import { placeOrder } from "@/lib/broker/delta-exchange";
+import { placeDeltaMarketOrderForUser } from "@/lib/broker/delta-orders";
+import { sendTradeAlert } from "@/lib/alerts/trade-alerts";
 import { logger } from "@/lib/logger";
 import { writeAppLog } from "@/lib/logging/app-log";
 
 const PAPER_EQUITY = Number(process.env.PAPER_EQUITY_USD ?? 10_000);
 
-function resolveDeltaProductId(symbol: string): number | null {
-  const raw = process.env.DELTA_PRODUCT_MAP_JSON;
-  if (raw) {
-    try {
-      const m = JSON.parse(raw) as Record<string, number>;
-      if (m[symbol] != null) return Number(m[symbol]);
-    } catch {
-      /* ignore */
-    }
-  }
-  const fb = process.env.DELTA_FALLBACK_PRODUCT_ID;
-  return fb ? Number(fb) : null;
-}
-
 function orderSideFromTrade(side: "long" | "short"): "buy" | "sell" {
   return side === "long" ? "buy" : "sell";
+}
+
+function moduleParamNumber(def: StrategyDefinition, key: string, fallback: number): number {
+  const raw = def.moduleParams?.[key];
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : fallback;
 }
 
 /** Settle an open trade at exit (fees, PnL, daily loss bucket). Used by SL/TP ticks and manual paper sells. */
@@ -67,6 +59,7 @@ export async function closeTradeAtPrice(trade: HydratedDocument<TradeDoc>, exitP
     message: `Trade closed ${reason}`,
     meta: { tradeId: trade._id.toString(), pnl, symbol: trade.symbol },
   }).catch(() => {});
+  await sendTradeAlert("close", trade);
 }
 
 /** Check open trades for symbol — exit on SL/TP vs last price (tick granularity). */
@@ -127,13 +120,17 @@ export async function processClosedCandle(
     if (await hasOpenDuplicate(sess.userId.toString(), sess.strategyId.toString(), symbol)) continue;
 
     const lastClose = candles[i].c;
-    const slPct = def.risk.stopLossPct;
-    const tpPct = def.risk.takeProfitPct;
     const entryPx = lastClose;
-    const sl =
-      def.side === "long" ? entryPx * (1 - slPct) : entryPx * (1 + slPct);
-    const tp =
-      def.side === "long" ? entryPx * (1 + tpPct) : entryPx * (1 - tpPct);
+    let sl =
+      def.side === "long" ? entryPx * (1 - def.risk.stopLossPct) : entryPx * (1 + def.risk.stopLossPct);
+    let tp =
+      def.side === "long" ? entryPx * (1 + def.risk.takeProfitPct) : entryPx * (1 - def.risk.takeProfitPct);
+
+    if (def.engine === "module" && def.moduleId === "liq_grab_long_simple" && def.side === "long") {
+      const rrMultiple = moduleParamNumber(def, "rrMultiple", def.risk.riskRewardMin ?? 3);
+      sl = candles[i].l;
+      tp = entryPx + Math.max(entryPx - sl, entryPx * 0.000001) * rrMultiple;
+    }
 
     const riskPct = user.riskProfile?.maxRiskPerTradePct ?? 1;
     const gate = canOpenTrade(user, riskPct);
@@ -185,59 +182,37 @@ export async function processClosedCandle(
         message: "Paper trade opened",
         meta: { tradeId: trade._id.toString(), symbol },
       }).catch(() => {});
-      continue;
-    }
-
-    const creds = await getDeltaCredentialsForUser(sess.userId.toString());
-    const productId = resolveDeltaProductId(symbol);
-    if (!creds || productId == null) {
-      logger.warn("Live trade skipped — missing Delta credentials or product id", {
-        userId: sess.userId.toString(),
-        symbol,
-      });
-      await Trade.deleteOne({ _id: trade._id });
+      await sendTradeAlert("open", trade);
       continue;
     }
 
     try {
-      const raw = await placeOrder(creds, {
-        product_id: productId,
-        size: qty,
-        side: orderSideFromTrade(def.side),
-        order_type: "market_order",
-      });
-      const brokerId =
-        raw &&
-        typeof raw === "object" &&
-        "result" in raw &&
-        raw.result &&
-        typeof raw.result === "object" &&
-        "id" in raw.result
-          ? String((raw.result as { id?: unknown }).id)
-          : undefined;
-
-      await Order.create({
+      const placed = await placeDeltaMarketOrderForUser({
         userId: sess.userId,
         tradeId: trade._id,
-        brokerOrderId: brokerId,
         symbol,
         side: orderSideFromTrade(def.side),
-        type: "market",
         qty,
         price: entryPx,
-        status: brokerId ? "filled" : "open",
-        paper: false,
-        raw: raw as Record<string, unknown>,
       });
+      if (!placed.ok) {
+        logger.warn("Live trade skipped — missing Delta credentials or product id", {
+          userId: sess.userId.toString(),
+          symbol,
+        });
+        await Trade.deleteOne({ _id: trade._id });
+        continue;
+      }
 
-      logger.info("Live order placed", { tradeId: trade._id.toString(), brokerId });
+      logger.info("Live order placed", { tradeId: trade._id.toString(), brokerId: placed.brokerId });
       await writeAppLog({
         userId: sess.userId.toString(),
         level: "info",
         source: "execution",
         message: "Live order placed",
-        meta: { tradeId: trade._id.toString(), brokerId },
+        meta: { tradeId: trade._id.toString(), brokerId: placed.brokerId },
       }).catch(() => {});
+      await sendTradeAlert("open", trade);
     } catch (e) {
       logger.error("Live order failed", { err: e, tradeId: trade._id.toString() });
       await Trade.deleteOne({ _id: trade._id });

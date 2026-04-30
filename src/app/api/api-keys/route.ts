@@ -6,6 +6,7 @@ import { connectDB } from "@/lib/db/mongoose";
 import { ApiKey } from "@/models/ApiKey";
 import { encryptSecret } from "@/lib/encryption";
 import { AppError } from "@/lib/errors";
+import { hasEnvDeltaCredentials } from "@/lib/broker/user-credentials";
 import mongoose from "mongoose";
 
 export const GET = withErrorHandler(async (req: Request) => {
@@ -13,14 +14,29 @@ export const GET = withErrorHandler(async (req: Request) => {
   if (!session) throw new AppError(401, "Unauthorized", "UNAUTHORIZED");
   await connectDB();
   const list = await ApiKey.find({ userId: session.sub }).sort({ createdAt: -1 }).lean();
+  const envDeltaKey = hasEnvDeltaCredentials()
+    ? [
+        {
+          id: "env-delta",
+          label: "Delta env",
+          provider: "delta",
+          lastFour: process.env.DELTA_API_KEY?.slice(-4),
+          source: "env",
+        },
+      ]
+    : [];
   return NextResponse.json({
-    keys: list.map((k) => ({
-      id: k._id.toString(),
-      label: k.label,
-      provider: k.provider,
-      lastFour: k.lastFour,
-      createdAt: k.createdAt,
-    })),
+    keys: [
+      ...envDeltaKey,
+      ...list.map((k) => ({
+        id: k._id.toString(),
+        label: k.label,
+        provider: k.provider,
+        lastFour: k.lastFour,
+        createdAt: k.createdAt,
+        source: "database",
+      })),
+    ],
   });
 });
 
